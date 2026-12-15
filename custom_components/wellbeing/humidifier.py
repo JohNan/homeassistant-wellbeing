@@ -88,9 +88,9 @@ class WellbeingHumidifier(WellbeingEntity, HumidifierEntity):
     async def async_turn_on(self, **kwargs) -> None:
         """Turn humidification on."""
         if self.get_appliance.mode == WorkMode.OFF:
-            await self.api.set_work_mode(
-                self.pnc_id, self.get_appliance.work_mode_from_preset_mode(None)
-            )
+            mode = self.get_appliance.work_mode_from_preset_mode(None)
+            await self.api.set_work_mode(self.pnc_id, mode)
+            self.get_appliance.set_mode(mode)
         await self.api.set_property(self.pnc_id, HUMIDIFIER_ATTR, True)
         self.set_optimistic_state(Platform.BINARY_SENSOR, HUMIDIFIER_ATTR, True)
         await self.async_refresh_later()

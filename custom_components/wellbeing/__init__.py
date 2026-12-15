@@ -141,7 +141,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Unload a config entry."""
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        hass.data[DOMAIN].pop(entry.entry_id)
+        coordinator = hass.data[DOMAIN].pop(entry.entry_id)
+        pending_task = getattr(coordinator, "_pending_refresh_task", None)
+        if pending_task is not None and not pending_task.done():
+            pending_task.cancel()
 
     return unload_ok
 
@@ -159,12 +162,35 @@ class WellbeingDataUpdateCoordinator(DataUpdateCoordinator):
         """Initialize."""
         self.api = client
         self._next_state_retry = float("-inf")
+        self._pending_refresh_task: asyncio.Task | None = None
         super().__init__(
             hass,
             _LOGGER,
             name=DOMAIN,
             update_interval=update_interval,
             config_entry=config_entry,
+        )
+
+    def async_schedule_refresh_later(self, delay: float) -> None:
+        """Schedule a debounced refresh after an appliance command."""
+        if (
+            self._pending_refresh_task is not None
+            and not self._pending_refresh_task.done()
+        ):
+            self._pending_refresh_task.cancel()
+
+        entry_id = self.config_entry.entry_id if self.config_entry else "coordinator"
+
+        async def _refresh() -> None:
+            try:
+                await asyncio.sleep(delay)
+                await self.async_request_refresh()
+            finally:
+                if self._pending_refresh_task is asyncio.current_task():
+                    self._pending_refresh_task = None
+
+        self._pending_refresh_task = self.hass.async_create_background_task(
+            _refresh(), f"wellbeing_refresh_{entry_id}"
         )
 
     async def _async_update_data(self):

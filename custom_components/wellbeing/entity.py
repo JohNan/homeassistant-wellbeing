@@ -96,6 +96,10 @@ class WellbeingEntity(CoordinatorEntity):
             await self.coordinator.async_request_refresh()
             return
 
+        if hasattr(self.coordinator, "async_schedule_refresh_later"):
+            self.coordinator.async_schedule_refresh_later(wait)
+            return
+
         async def _refresh() -> None:
             await asyncio.sleep(wait)
             await self.coordinator.async_request_refresh()

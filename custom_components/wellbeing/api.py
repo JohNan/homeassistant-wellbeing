@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from dataclasses import dataclass, field
 from enum import StrEnum
 from time import monotonic
 
@@ -25,9 +26,52 @@ from pyelectroluxgroup.appliance import Appliance as ApiAppliance
 
 # How long a value set from Home Assistant is kept over what the cloud
 # reports, until the cloud confirms it. The Electrolux cloud lags the
-# appliance by 15-20 s and live stream events for other properties would
-# otherwise overwrite the optimistic value in the meantime.
-OPTIMISTIC_TTL = 25
+# appliance by 15-85 s depending on the model and live stream events for
+# other properties would otherwise overwrite the optimistic value in the meantime.
+OPTIMISTIC_TTL = 120
+
+
+@dataclass(slots=True)
+class _OptimisticEntry:
+    value: object
+    stale: tuple[object, ...] | None
+    expires: float
+
+
+@dataclass(slots=True)
+class _OptimisticState:
+    mode: _OptimisticEntry | None = None
+    attrs: dict[str, _OptimisticEntry] = field(default_factory=dict)
+
+
+def _merge_stale(
+    existing: _OptimisticEntry | None,
+    reported: object,
+    has_reported: bool,
+    target: object,
+    now: float,
+    *,
+    normalize=None,
+) -> tuple[object, ...] | None:
+    """Build the set of stale/prior values to ignore while target is pending."""
+    norm_target = normalize(target) if normalize else target
+    existing_active = existing is not None and now <= existing.expires
+    if not has_reported and (not existing_active or existing.stale is None):
+        return None
+
+    candidates: list[object] = []
+    if existing_active:
+        if existing.stale is not None:
+            candidates.extend(existing.stale)
+        candidates.append(normalize(existing.value) if normalize else existing.value)
+    if has_reported:
+        candidates.append(normalize(reported) if normalize else reported)
+
+    deduped: list[object] = []
+    for item in candidates:
+        if item != norm_target and item not in deduped:
+            deduped.append(item)
+    return tuple(deduped)
 
 
 def _normalize(value):
@@ -332,7 +376,14 @@ class Appliance:
     model: Model
     reported_state: dict
 
-    def __init__(self, name, pnc_id, model) -> None:
+    def __init__(
+        self,
+        name,
+        pnc_id,
+        model,
+        *,
+        optimistic_state: _OptimisticState | None = None,
+    ) -> None:
         self.model = Model(model)
         self.pnc_id = pnc_id
         self.name = name
@@ -340,9 +391,26 @@ class Appliance:
         # The appliance's own Workmode; `mode` may be a virtual preset
         # (Heat / Quiet / PowerOff) derived from other properties.
         self.work_mode_raw: WorkMode = WorkMode.UNDEFINED
+        self.mode: WorkMode | str = WorkMode.UNDEFINED
+        self._reported_mode: WorkMode | str = WorkMode.UNDEFINED
+        self.reported_state = {}
+        self.entities = []
         self.capabilities = {}
-        self._optimistic: dict[str, tuple[object, float]] = {}
-        self._optimistic_mode: tuple[WorkMode, float] | None = None
+        self._optimistic_state = (
+            optimistic_state if optimistic_state is not None else _OptimisticState()
+        )
+
+    @property
+    def _optimistic(self) -> dict[str, _OptimisticEntry]:
+        return self._optimistic_state.attrs
+
+    @property
+    def _optimistic_mode(self) -> _OptimisticEntry | None:
+        return self._optimistic_state.mode
+
+    @_optimistic_mode.setter
+    def _optimistic_mode(self, entry: _OptimisticEntry | None) -> None:
+        self._optimistic_state.mode = entry
 
     @property
     def display_name(self) -> str:
@@ -839,37 +907,78 @@ class Appliance:
 
     def clear_mode(self):
         self.mode = WorkMode.UNDEFINED
-        self._optimistic_mode = None
+        self._optimistic_state.mode = None
 
     def set_mode(self, mode: WorkMode):
         """Set the mode optimistically until the cloud confirms it."""
+        now = monotonic()
+        has_reported = self._reported_mode != WorkMode.UNDEFINED
+        stale = _merge_stale(
+            self._optimistic_state.mode,
+            self._reported_mode,
+            has_reported,
+            mode,
+            now,
+        )
         self.mode = mode
-        self._optimistic_mode = (mode, monotonic() + OPTIMISTIC_TTL)
+        self._optimistic_state.mode = _OptimisticEntry(
+            mode, stale, now + OPTIMISTIC_TTL
+        )
 
     def set_optimistic(self, attr: str, value) -> None:
         """Keep a value sent to the appliance until the cloud confirms it."""
-        self._optimistic[attr] = (value, monotonic() + OPTIMISTIC_TTL)
+        now = monotonic()
+        has_reported = attr in self.reported_state
+        stale = _merge_stale(
+            self._optimistic_state.attrs.get(attr),
+            self.reported_state.get(attr),
+            has_reported,
+            value,
+            now,
+            normalize=_normalize,
+        )
+        self._optimistic_state.attrs[attr] = _OptimisticEntry(
+            value, stale, now + OPTIMISTIC_TTL
+        )
         for entity in self.entities:
             if entity.attr == attr:
                 entity._state = value
 
+    def clear_optimistic(self, attr: str) -> None:
+        """Clear any pending optimistic value for a single attribute."""
+        self._optimistic_state.attrs.pop(attr, None)
+
     def _apply_optimistic(self, data) -> None:
         now = monotonic()
-        if self._optimistic_mode is not None:
-            mode, expires = self._optimistic_mode
-            if now > expires or self.mode == mode:
-                self._optimistic_mode = None
+        entry = self._optimistic_state.mode
+        if entry is not None:
+            external_change = (
+                entry.stale is not None
+                and self.mode != WorkMode.UNDEFINED
+                and self.mode not in entry.stale
+            )
+            if now > entry.expires or self.mode == entry.value or external_change:
+                self._optimistic_state.mode = None
             else:
-                self.mode = mode
-        for attr, (value, expires) in list(self._optimistic.items()):
-            if now > expires or (
-                attr in data and _normalize(data[attr]) == _normalize(value)
-            ):
-                del self._optimistic[attr]
+                self.mode = entry.value
+
+        for attr, attr_entry in list(self._optimistic_state.attrs.items()):
+            if now > attr_entry.expires:
+                del self._optimistic_state.attrs[attr]
                 continue
+            if attr in data:
+                reported_norm = _normalize(data[attr])
+                target_norm = _normalize(attr_entry.value)
+                external_change = (
+                    attr_entry.stale is not None
+                    and reported_norm not in attr_entry.stale
+                )
+                if reported_norm == target_norm or external_change:
+                    del self._optimistic_state.attrs[attr]
+                    continue
             for entity in self.entities:
                 if entity.attr == attr:
-                    entity._state = value
+                    entity._state = attr_entry.value
 
     def setup(self, data, capabilities):
         self.reported_state = data
@@ -903,6 +1012,7 @@ class Appliance:
                 data.get("QuietFan", "")
             ).casefold() == "on" and self.has_capability("QuietFan"):
                 self.mode = WorkMode.QUITE
+        self._reported_mode = self.mode
         if "LouverSwingWorkmode" in data:
             self.louver_swing_mode = LouverSwingMode(data.get("LouverSwing"))
         if "powerMode" in data:
@@ -1131,6 +1241,7 @@ class WellbeingApiClient:
         self._load_lock = asyncio.Lock()
         self._livestream_revision = 0
         self._livestream_updates: dict[str, dict[str, tuple[int, object]]] = {}
+        self._optimistic_states: dict[str, _OptimisticState] = {}
         self._selected_maps: dict[str, str] = {}
         self._interactive_maps: dict[str, list] = {}
 
@@ -1221,7 +1332,14 @@ class WellbeingApiClient:
                 continue
 
             try:
-                app = Appliance(appliance_name, appliance_id, model_name)
+                app = Appliance(
+                    appliance_name,
+                    appliance_id,
+                    model_name,
+                    optimistic_state=self._optimistic_states.setdefault(
+                        appliance_id, _OptimisticState()
+                    ),
+                )
             except ValueError:
                 _LOGGER.warning(
                     "Skipping unsupported %s appliance %s with model %s",
