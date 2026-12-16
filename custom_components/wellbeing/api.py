@@ -1676,12 +1676,17 @@ class WellbeingApiClient:
                 await asyncio.sleep(delay)
                 await appliance.async_update()
             reported = appliance.state.get("Workmode")
-            if isinstance(reported, str) and reported.casefold() == mode.value.casefold():
+            if (
+                isinstance(reported, str)
+                and reported.casefold() == mode.value.casefold()
+            ):
                 return True
 
         _LOGGER.warning(
             "Appliance %s did not confirm Workmode %s after %s seconds",
-            pnc_id, mode.value, sum(delays),
+            pnc_id,
+            mode.value,
+            sum(delays),
         )
         return False
 
