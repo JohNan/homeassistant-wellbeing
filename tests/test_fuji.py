@@ -6,6 +6,7 @@ import pytest
 from homeassistant.const import Platform
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.wellbeing import api as wellbeing_api
 from custom_components.wellbeing.api import Appliance, Appliances, Model, WorkMode
 from custom_components.wellbeing.const import DOMAIN
 
@@ -228,8 +229,11 @@ def test_virtual_presets_from_feature_properties():
     assert quiet.mode == WorkMode.QUITE
 
 
-def test_optimistic_values_survive_stale_cloud_state():
+def test_optimistic_values_survive_stale_cloud_state(monkeypatch):
     """Values set from HA are kept until the cloud confirms them or they expire."""
+    now = 1000.0
+    monkeypatch.setattr(wellbeing_api, "monotonic", lambda: now)
+
     appliance = _fuji_appliance()
     appliance.set_mode(WorkMode.HEAT)
     appliance.set_optimistic("LouverSwing", "swing")
@@ -252,7 +256,7 @@ def test_optimistic_values_survive_stale_cloud_state():
 
     # Expired entries give way to whatever the cloud reports.
     appliance.set_mode(WorkMode.QUITE)
-    appliance._optimistic_mode = (WorkMode.QUITE, 0)
+    now += wellbeing_api.OPTIMISTIC_TTL + 1
     appliance.setup(dict(FUJI_STATE), FUJI_CAPABILITIES)
     assert appliance.mode == WorkMode.AUTO
 

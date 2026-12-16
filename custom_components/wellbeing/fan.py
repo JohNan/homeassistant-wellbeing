@@ -81,6 +81,12 @@ class WellbeingFan(WellbeingEntity, FanEntity):
         _LOGGER.debug(f"percentage - speed: {speed} percentage: {percentage}")
         return percentage
 
+    def _notify_state_changed(self) -> None:
+        if self.hass is not None:
+            self.coordinator.async_update_listeners()
+        else:
+            self.async_write_ha_state()
+
     async def _ensure_pm700_manual(self) -> None:
         """Wait for the Pure Multi 700 to report Manual before setting speed."""
         if self.get_appliance.model != Model.PM700:
@@ -93,19 +99,12 @@ class WellbeingFan(WellbeingEntity, FanEntity):
 
     async def async_set_percentage(self, percentage: int) -> None:
         """Set the speed percentage of the fan."""
-        self._speed = math.ceil(
-            percentage_to_ranged_value(self._speed_range, percentage)
-        )
-        self.get_entity.clear_state()
-        self.async_write_ha_state()
-
-        _LOGGER.debug(
-            f"async_set_percentage - speed: {self._speed} percentage: {percentage}"
-        )
-
         if percentage == 0:
             await self.async_turn_off()
             return
+
+        speed = math.ceil(percentage_to_ranged_value(self._speed_range, percentage))
+        _LOGGER.debug(f"async_set_percentage - speed: {speed} percentage: {percentage}")
 
         is_manual = (
             self.preset_mode == WorkMode.MANUAL
@@ -116,9 +115,11 @@ class WellbeingFan(WellbeingEntity, FanEntity):
             await self.async_set_preset_mode(WorkMode.MANUAL)
 
         await self._ensure_pm700_manual()
-        await self.api.set_fan_speed(self.pnc_id, self._speed)
-
-        self.async_write_ha_state()
+        await self.api.set_fan_speed(self.pnc_id, speed)
+        self._speed = speed
+        self.set_optimistic_state(Platform.FAN, self.entity_attr, speed)
+        if self.hass is None:
+            self.async_write_ha_state()
         await self.async_refresh_later()
 
     @property
@@ -138,15 +139,15 @@ class WellbeingFan(WellbeingEntity, FanEntity):
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Set new preset mode."""
         self._valid_preset_mode_or_raise(preset_mode)
-        self._preset_mode = WorkMode(preset_mode)
+        mode = WorkMode(preset_mode)
 
-        self.get_appliance.set_mode(self._preset_mode)
-        self._set_optimistic_features(self._preset_mode)
-        if self.hass is not None:
-            self.coordinator.async_update_listeners()
-        else:
-            self.async_write_ha_state()
-        await self.api.set_work_mode(self.pnc_id, self._preset_mode)
+        await self.api.set_work_mode(self.pnc_id, mode)
+        self._preset_mode = mode
+        self.get_appliance.set_mode(mode)
+        self._set_optimistic_features(mode)
+        if mode == WorkMode.OFF:
+            self.get_appliance.clear_optimistic(self.entity_attr)
+        self._notify_state_changed()
         await self.async_refresh_later()
 
     def _set_optimistic_features(self, mode: WorkMode) -> None:
@@ -166,12 +167,6 @@ class WellbeingFan(WellbeingEntity, FanEntity):
     async def async_turn_on(
         self, percentage: int | None = None, preset_mode: str | None = None, **kwargs
     ) -> None:
-        self._preset_mode = (
-            WorkMode.MANUAL
-            if percentage is not None
-            else self.get_appliance.work_mode_from_preset_mode(preset_mode)
-        )
-
         # Handle incorrect percentage
         if percentage is not None and isinstance(percentage, str):
             try:
@@ -180,27 +175,42 @@ class WellbeingFan(WellbeingEntity, FanEntity):
                 _LOGGER.error(f"Invalid percentage value: {percentage}")
                 return
 
+        mode = (
+            WorkMode.MANUAL
+            if percentage is not None
+            else self.get_appliance.work_mode_from_preset_mode(preset_mode)
+        )
+
         # Proceed with the provided or default percentage
-        self._speed = math.ceil(
+        speed = math.ceil(
             percentage_to_ranged_value(self._speed_range, percentage or 10)
         )
-        self.get_appliance.set_mode(self._preset_mode)
-        self.async_write_ha_state()
 
-        await self.api.set_work_mode(self.pnc_id, self._preset_mode)
+        await self.api.set_work_mode(self.pnc_id, mode)
+        self._preset_mode = mode
+        self.get_appliance.set_mode(mode)
+        self._set_optimistic_features(mode)
 
-        if self._preset_mode == WorkMode.MANUAL:
-            await self._ensure_pm700_manual()
-            await self.api.set_fan_speed(self.pnc_id, self._speed)
+        if mode == WorkMode.MANUAL:
+            try:
+                await self._ensure_pm700_manual()
+                await self.api.set_fan_speed(self.pnc_id, speed)
+            except Exception:
+                self._notify_state_changed()
+                await self.async_refresh_later()
+                raise
+            self._speed = speed
+            self.get_appliance.set_optimistic(self.entity_attr, speed)
 
+        self._notify_state_changed()
         await self.async_refresh_later()
 
     async def async_turn_off(self, **kwargs) -> None:
         """Turn off the entity."""
+        await self.api.set_work_mode(self.pnc_id, WorkMode.OFF)
         self._preset_mode = WorkMode.OFF
         self._speed = 0
-        self.get_appliance.set_mode(self._preset_mode)
-        self.async_write_ha_state()
-
-        await self.api.set_work_mode(self.pnc_id, WorkMode.OFF)
+        self.get_appliance.set_mode(WorkMode.OFF)
+        self.get_appliance.clear_optimistic(self.entity_attr)
+        self._notify_state_changed()
         await self.async_refresh_later()
