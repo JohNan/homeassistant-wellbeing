@@ -39,13 +39,20 @@ class WellbeingFlowHandler(ConfigFlow, domain=DOMAIN):  # type: ignore[call-arg]
         self._errors = {}
         self._token_manager = WellBeingConfigFlowTokenManager()
 
+    @staticmethod
+    def _strip_credentials(user_input: dict[str, Any]) -> None:
+        """Strip leading/trailing whitespace from credential fields in-place."""
+        for key in (CONF_API_KEY, CONF_ACCESS_TOKEN, CONF_REFRESH_TOKEN):
+            if isinstance(user_input.get(key), str):
+                user_input[key] = user_input[key].strip()
+
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Handle a flow initialized by the user."""
         self._errors = {}
-        _LOGGER.debug(user_input)
         if user_input is not None:
+            self._strip_credentials(user_input)
             try:
                 await self._test_credentials(
                     user_input[CONF_ACCESS_TOKEN],
@@ -84,6 +91,7 @@ class WellbeingFlowHandler(ConfigFlow, domain=DOMAIN):  # type: ignore[call-arg]
         errors: dict[str, str] = {}
 
         if user_input is not None:
+            self._strip_credentials(user_input)
             try:
                 await self._test_credentials(
                     user_input[CONF_ACCESS_TOKEN],
