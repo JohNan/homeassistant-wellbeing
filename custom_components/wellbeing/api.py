@@ -1301,16 +1301,19 @@ class WellbeingApiClient:
             if revision > poll_revision:
                 self._set_appliance_state(appliance, property_name, value)
 
+    async def _async_poll_appliance(self, appliance: ApiAppliance) -> None:
+        poll_revision = self._livestream_revision
+        await appliance.async_update()
+        # The poll supersedes earlier stream values. Preserve only events
+        # received while this appliance request was in flight.
+        self._reapply_concurrent_livestream_updates(appliance, poll_revision)
+
     async def async_get_appliances(self) -> Appliances:
         """Get data from the API."""
 
         await self._ensure_loaded()
         for appliance in self._api_appliances.values():
-            poll_revision = self._livestream_revision
-            await appliance.async_update()
-            # The poll supersedes earlier stream values. Preserve only events
-            # received while this appliance request was in flight.
-            self._reapply_concurrent_livestream_updates(appliance, poll_revision)
+            await self._async_poll_appliance(appliance)
 
         found_appliances = {}
         for appliance in (appliance for appliance in self._api_appliances.values()):
@@ -1789,15 +1792,23 @@ class WellbeingApiClient:
         if appliance is None:
             return False
 
-        for delay in (0, *delays):
-            if delay:
-                await asyncio.sleep(delay)
-                await appliance.async_update()
-            reported = appliance.state.get("Workmode")
-            if (
+        def mode_confirmed() -> bool:
+            reported = _api_reported(appliance).get("Workmode")
+            return (
                 isinstance(reported, str)
                 and reported.casefold() == mode.value.casefold()
-            ):
+            )
+
+        if mode_confirmed():
+            return True
+
+        for delay in delays:
+            await asyncio.sleep(delay)
+            # The live stream may have confirmed the mode while we waited.
+            if mode_confirmed():
+                return True
+            await self._async_poll_appliance(appliance)
+            if mode_confirmed():
                 return True
 
         _LOGGER.warning(

@@ -192,6 +192,8 @@ class WellbeingFan(WellbeingEntity, FanEntity):
         self._set_optimistic_features(mode)
 
         if mode == WorkMode.MANUAL:
+            if self.get_appliance.model == Model.PM700:
+                self._notify_state_changed()
             try:
                 await self._ensure_pm700_manual()
                 await self.api.set_fan_speed(self.pnc_id, speed)
