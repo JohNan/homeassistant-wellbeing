@@ -1,10 +1,13 @@
 """Tests for the platforms of the Wellbeing integration."""
 
+import logging
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from homeassistant.helpers import entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.wellbeing import PLATFORMS
 from custom_components.wellbeing.api import Appliance, Appliances
 from custom_components.wellbeing.const import DOMAIN
 from custom_components.wellbeing.switch import WellbeingSwitch
@@ -460,5 +463,142 @@ async def test_platforms(hass):
             mock_set_feature.assert_called_with("pnc_pur1", "UILight", False)
 
         # Clean unload
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+
+
+@pytest.mark.asyncio
+async def test_entity_id_domains_match_platforms(hass, caplog):
+    """Ensure all entity IDs use their platform domain without HA frame warnings."""
+    purifier_app = Appliance("Luchtreiniger", "pnc_pur1", "Fuji")
+    purifier_app.brand = "AEG"
+    purifier_app.serialNumber = "sn_pur1"
+    purifier_app.device = "MULTI_AIR_PURIFIER"
+    purifier_app.setup(
+        {
+            "Workmode": "Auto",
+            "Fanspeed": 2,
+            "FilterLife_1": 80,
+            "status": "enabled",
+            "connectionState": "Connected",
+            "SafetyLock": True,
+            "Ionizer": True,
+            "UILight": False,
+            "UVWaterState": "on",
+            "QuietFan": "off",
+            "Heating": False,
+            "Humidification": False,
+            "HumidityTarget": 50,
+            "Humidity": 45,
+            "Temp": 22.0,
+            "TemperatureTarget": 22,
+            "LouverSwing": "off",
+            "applianceState": "running",
+        },
+        {
+            "Ionizer": {"access": "readwrite"},
+            "UILight": {"access": "readwrite"},
+            "SafetyLock": {"access": "readwrite"},
+            "UVWaterState": {"access": "readwrite"},
+            "QuietFan": {"access": "readwrite"},
+            "Heating": {"access": "readwrite"},
+            "Humidification": {"access": "readwrite"},
+            "LouverSwing": {"access": "readwrite"},
+        },
+    )
+
+    vacuum_app = Appliance("Vacuum Cleaner", "pnc_vac1", "PUREi9")
+    vacuum_app.brand = "Electrolux"
+    vacuum_app.serialNumber = "sn_vac1"
+    vacuum_app.device = "ROBOTIC_VACUUM_CLEANER"
+    vacuum_app.setup(
+        {
+            "batteryStatus": 90,
+            "robotStatus": 9,
+            "powerMode": 3,
+            "vacuumMode": "eco",
+            "FrmVer_NIU": "v1.0",
+            "status": "Running",
+            "connectionState": "Connected",
+        },
+        {},
+    )
+
+    climate_app = Appliance("Climate AC", "pnc_ac1", "COMFORT600")
+    climate_app.brand = "Electrolux"
+    climate_app.serialNumber = "sn_ac1"
+    climate_app.device = "PORTABLE_AIR_CONDITIONER"
+    climate_app.setup(
+        {
+            "mode": "cool",
+            "targetTemperatureC": 22.0,
+            "sleepMode": False,
+            "compressorState": True,
+            "FrmVer_NIU": "v3.0",
+            "connectionState": "Connected",
+            "status": "unknown",
+            "applianceState": True,
+            "ambientTemperatureC": 22.0,
+            "fanSpeedSetting": "low",
+            "verticalSwing": False,
+        },
+        {},
+    )
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            "api_key": "test_api_key",
+            "access_token": "test_access_token",
+            "refresh_token": "test_refresh_token",
+        },
+        options={"stream": False},
+        entry_id="test_domain_entry_id",
+    )
+    entry.add_to_hass(hass)
+
+    with (
+        patch("custom_components.wellbeing.WellbeingHubAPI") as mock_hub_class,
+        patch(
+            "custom_components.wellbeing.WellbeingApiClient.async_get_appliances"
+        ) as mock_get_appliances,
+    ):
+        mock_hub_class.return_value = AsyncMock()
+        mock_get_appliances.return_value = Appliances(
+            {
+                "pnc_pur1": purifier_app,
+                "pnc_vac1": vacuum_app,
+                "pnc_ac1": climate_app,
+            }
+        )
+
+        with caplog.at_level(logging.WARNING, logger="homeassistant.helpers.frame"):
+            assert await hass.config_entries.async_setup(entry.entry_id)
+            await hass.async_block_till_done()
+
+        frame_records = [
+            r
+            for r in caplog.records
+            if r.name == "homeassistant.helpers.frame" and r.levelno >= logging.WARNING
+        ]
+        assert frame_records == []
+
+        entity_registry = er.async_get(hass)
+        entries = er.async_entries_for_config_entry(entity_registry, entry.entry_id)
+
+        assert {e.domain for e in entries} == {p.value for p in PLATFORMS}
+        for entity_entry in entries:
+            assert entity_entry.entity_id.split(".", 1)[0] == entity_entry.domain
+
+        registered_entity_ids = {e.entity_id for e in entries}
+        expected_issue_230_ids = {
+            "binary_sensor.wellbeing_luchtreiniger_status",
+            "binary_sensor.wellbeing_luchtreiniger_safetylock",
+            "switch.wellbeing_luchtreiniger_ionizer",
+            "switch.wellbeing_luchtreiniger_uilight",
+            "switch.wellbeing_luchtreiniger_safetylock",
+        }
+        assert expected_issue_230_ids.issubset(registered_entity_ids)
+
         assert await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()

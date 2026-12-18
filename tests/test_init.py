@@ -131,3 +131,31 @@ async def test_state_forbidden_recovery(hass, monkeypatch, error):
     assert entry.data["refresh_token"] == (
         "old-refresh" if error is ConfigEntryAuthFailed else "new-refresh"
     )
+
+
+def test_token_manager_strips_credential_whitespace(hass):
+    """Test WellBeingTokenManager strips whitespace on init and update."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            "api_key": "  init_key  ",
+            "access_token": "\tinit_access\n",
+            "refresh_token": " init_refresh ",
+        },
+    )
+    entry.add_to_hass(hass)
+
+    manager = WellBeingTokenManager(hass, entry)
+    assert manager.api_key == "init_key"
+    assert manager.access_token == "init_access"
+    assert manager.refresh_token == "init_refresh"
+
+    manager.update(" new_access ", "\tnew_refresh\n", " new_key ")
+    assert manager.api_key == "new_key"
+    assert manager.access_token == "new_access"
+    assert manager.refresh_token == "new_refresh"
+    assert entry.data == {
+        "api_key": "new_key",
+        "access_token": "new_access",
+        "refresh_token": "new_refresh",
+    }

@@ -150,3 +150,80 @@ async def test_options_flow(hass):
         "scan_interval": 30,
         "stream": True,
     }
+
+
+@pytest.mark.asyncio
+async def test_flow_strips_credential_whitespace(hass):
+    """Test whitespace around credentials is stripped in user and reauth flows."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": config_entries.SOURCE_USER}
+    )
+
+    with patch("custom_components.wellbeing.config_flow.ElectroluxHubAPI") as mock_hub:
+        mock_instance = AsyncMock()
+        mock_instance.async_get_appliances.return_value = []
+        mock_hub.return_value = mock_instance
+
+        result2 = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {
+                "api_key": "  good_key  ",
+                "access_token": "\tgood_token\n",
+                "refresh_token": " good_refresh ",
+                "stream": False,
+            },
+        )
+        token_manager = mock_hub.call_args.kwargs["token_manager"]
+        assert token_manager.api_key == "good_key"
+        assert token_manager.access_token == "good_token"
+        assert token_manager.refresh_token == "good_refresh"
+
+    assert result2["type"] == data_entry_flow.FlowResultType.CREATE_ENTRY
+    assert result2["data"] == {
+        "api_key": "good_key",
+        "access_token": "good_token",
+        "refresh_token": "good_refresh",
+    }
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            "api_key": "old_key",
+            "access_token": "old_token",
+            "refresh_token": "old_refresh",
+        },
+        entry_id="reauth_strip_entry_id",
+    )
+    entry.add_to_hass(hass)
+
+    reauth_result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": config_entries.SOURCE_REAUTH, "entry_id": entry.entry_id},
+        data=entry.data,
+    )
+
+    with patch("custom_components.wellbeing.config_flow.ElectroluxHubAPI") as mock_hub:
+        mock_instance = AsyncMock()
+        mock_instance.async_get_appliances.return_value = []
+        mock_hub.return_value = mock_instance
+
+        reauth_result2 = await hass.config_entries.flow.async_configure(
+            reauth_result["flow_id"],
+            {
+                "api_key": "  new_key ",
+                "access_token": " new_token\t",
+                "refresh_token": "\nnew_refresh  ",
+            },
+        )
+        token_manager = mock_hub.call_args.kwargs["token_manager"]
+        assert token_manager.api_key == "new_key"
+        assert token_manager.access_token == "new_token"
+        assert token_manager.refresh_token == "new_refresh"
+
+    assert reauth_result2["type"] == data_entry_flow.FlowResultType.ABORT
+    assert reauth_result2["reason"] == "reauth_successful"
+    assert entry.data == {
+        "api_key": "new_key",
+        "access_token": "new_token",
+        "refresh_token": "new_refresh",
+    }

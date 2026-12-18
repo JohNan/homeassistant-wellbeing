@@ -10,7 +10,7 @@ import logging
 from datetime import timedelta
 from time import monotonic
 
-from aiohttp import ClientResponseError, ClientSession
+from aiohttp import ClientResponseError
 from homeassistant.components.http import HomeAssistantView
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ACCESS_TOKEN, CONF_API_KEY, Platform
@@ -57,10 +57,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
         base_interval = DEFAULT_SCAN_INTERVAL
 
     use_stream = entry.options.get(CONF_STREAM, DEFAULT_STREAM)
-    if use_stream:
-        update_interval = timedelta(seconds=base_interval * 5)
-    else:
-        update_interval = timedelta(seconds=base_interval)
+    base_update_interval = timedelta(seconds=base_interval)
+    stream_update_interval = (
+        timedelta(seconds=base_interval * 5) if use_stream else None
+    )
 
     token_manager = WellBeingTokenManager(hass, entry)
     try:
@@ -75,19 +75,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     coordinator = WellbeingDataUpdateCoordinator(
         hass,
         client=client,
-        update_interval=update_interval,
+        update_interval=base_update_interval,
         config_entry=entry,
+        stream_update_interval=stream_update_interval,
     )
 
     await coordinator.async_config_entry_first_refresh()
+
+    if not coordinator.last_update_success:
+        raise ConfigEntryNotReady from coordinator.last_exception
 
     if use_stream:
         entry.async_create_background_task(
             hass, coordinator._listen_for_changes(), "wellbeing_stream"
         )
-
-    if not coordinator.last_update_success:
-        raise ConfigEntryNotReady from coordinator.last_exception
 
     hass.data[DOMAIN][entry.entry_id] = coordinator
 
@@ -158,11 +159,15 @@ class WellbeingDataUpdateCoordinator(DataUpdateCoordinator):
         client: WellbeingApiClient,
         update_interval: timedelta,
         config_entry: ConfigEntry,
+        stream_update_interval: timedelta | None = None,
     ) -> None:
         """Initialize."""
         self.api = client
         self._next_state_retry = float("-inf")
         self._pending_refresh_task: asyncio.Task | None = None
+        self._base_update_interval = update_interval
+        self._stream_update_interval = stream_update_interval
+        self._stream_active = False
         super().__init__(
             hass,
             _LOGGER,
@@ -193,6 +198,32 @@ class WellbeingDataUpdateCoordinator(DataUpdateCoordinator):
             _refresh(), f"wellbeing_refresh_{entry_id}"
         )
 
+    def set_stream_active(self, active: bool) -> None:
+        """Adjust polling interval based on livestream connection state."""
+        target = (
+            self._stream_update_interval
+            if active and self._stream_update_interval is not None
+            else self._base_update_interval
+        )
+        self._stream_active = active
+        if self.update_interval != target:
+            shortening = (
+                self.update_interval is not None and target < self.update_interval
+            )
+            self.update_interval = target
+            if shortening and self._unsub_refresh is not None:
+                self._schedule_refresh()
+            if active and self._stream_update_interval is not None:
+                _LOGGER.info(
+                    "Livestream connected; setting poll interval to %ss",
+                    int(target.total_seconds()),
+                )
+            else:
+                _LOGGER.info(
+                    "Livestream unavailable; restoring poll interval to %ss",
+                    int(target.total_seconds()),
+                )
+
     async def _async_update_data(self):
         """Update data via library."""
         try:
@@ -220,40 +251,55 @@ class WellbeingDataUpdateCoordinator(DataUpdateCoordinator):
 
     async def _listen_for_changes(self):
         """Listen to live stream for changes."""
-        async for event in self.api._hub.watch_appliances():
-            appliance_id = event.get("applianceId")
-            property_name = event.get("property")
-            value = event.get("value")
-
-            if not appliance_id or not property_name:
-                continue
-
-            if self.api.update_appliance_state(
-                self.data["appliances"], appliance_id, property_name, value
+        try:
+            async for event in self.api._hub.watch_appliances(
+                on_state_change=self.set_stream_active
             ):
-                # Notify entities without async_set_updated_data: that would
-                # reset the polling schedule, and a steady trickle of stream
-                # events (e.g. battery updates) would then postpone polling
-                # indefinitely, freezing every property that only arrives via
-                # polling.
-                self.async_update_listeners()
+                appliance_id = event.get("applianceId")
+                property_name = event.get("property")
+                value = event.get("value")
+
+                if not appliance_id or not property_name:
+                    continue
+
+                if not self.data or "appliances" not in self.data:
+                    continue
+
+                if self.api.update_appliance_state(
+                    self.data["appliances"], appliance_id, property_name, value
+                ):
+                    # Notify entities without async_set_updated_data: that would
+                    # reset the polling schedule, and a steady trickle of stream
+                    # events (e.g. battery updates) would then postpone polling
+                    # indefinitely, freezing every property that only arrives via
+                    # polling.
+                    self.async_update_listeners()
+        finally:
+            self.set_stream_active(False)
+
+
+def _strip_if_str(value: str | None) -> str | None:
+    """Return trimmed string when present."""
+    return value.strip() if isinstance(value, str) else value
 
 
 class WellBeingTokenManager(TokenManager):
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry):
         self._hass = hass
         self._entry = entry
-        self.force_refresh = False
-        api_key = entry.data.get(CONF_API_KEY)
-        refresh_token = entry.data.get(CONF_REFRESH_TOKEN)
-        access_token = entry.data.get(CONF_ACCESS_TOKEN)
+        api_key = _strip_if_str(entry.data.get(CONF_API_KEY))
+        refresh_token = _strip_if_str(entry.data.get(CONF_REFRESH_TOKEN))
+        access_token = _strip_if_str(entry.data.get(CONF_ACCESS_TOKEN))
         super().__init__(access_token, refresh_token, api_key)
 
-    def is_token_valid(self) -> bool:
-        """Let the SDK renew a locally valid token if a state read rejected it."""
-        return not self.force_refresh and super().is_token_valid()
-
     def update(self, access_token: str, refresh_token: str, api_key: str | None = None):
+        access_token = (
+            access_token.strip() if isinstance(access_token, str) else access_token
+        )
+        refresh_token = (
+            refresh_token.strip() if isinstance(refresh_token, str) else refresh_token
+        )
+        api_key = _strip_if_str(api_key)
         super().update(access_token, refresh_token, api_key)
         _LOGGER.debug("Tokens updated")
         _LOGGER.debug(f"Api key: {self._mask_access_token(self.api_key)}")
@@ -282,22 +328,11 @@ class WellBeingTokenManager(TokenManager):
 
 
 class WellbeingHubAPI(ElectroluxHubAPI):
-    """Serialize token refreshes shared by polling and other API calls."""
-
-    def __init__(self, session: ClientSession, token_manager: WellBeingTokenManager):
-        super().__init__(session, token_manager)
-        self._refresh_lock = asyncio.Lock()
+    """Hub API client for the Wellbeing integration."""
 
     async def async_get_access_token(self, *, rejected_token: str | None = None) -> str:
-        async with self._refresh_lock:
-            self.token_manager.force_refresh = (
-                rejected_token is not None
-                and rejected_token == self.token_manager.access_token
-            )
-            try:
-                return await super().async_get_access_token()
-            finally:
-                self.token_manager.force_refresh = False
+        """Return a valid access token, refreshing if the rejected one is still current."""
+        return await super().async_get_access_token(rejected_token=rejected_token)
 
 
 def _is_state_forbidden(error: ClientResponseError) -> bool:

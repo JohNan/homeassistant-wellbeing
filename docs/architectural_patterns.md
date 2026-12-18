@@ -5,11 +5,11 @@ Instead of hardcoding entities, platforms query the coordinator's parsed capabil
 - Setup helper: [binary_sensor.py:L10-25](file:///workspace/homeassistant-wellbeing/custom_components/wellbeing/binary_sensor.py#L10-25)
 - Entity representation in api model: [api.py:L130-161](file:///workspace/homeassistant-wellbeing/custom_components/wellbeing/api.py#L130-161)
 
-## 2. Hybrid Polling and WebSocket Streaming Coordinator
-Implements a polling coordinator that scales frequency depending on appliance activity (e.g. active vacuum). Integrates a live stream update loop. To prevent frequent stream updates from delaying/postponing polling updates (which fetch poll-only metadata like map coordinates), stream updates notify listeners without resetting the coordinator's next poll timer.
-- Live stream listening task: [__init__.py:L85-89](file:///workspace/homeassistant-wellbeing/custom_components/wellbeing/__init__.py#L85-89)
-- Polling schedule adjustments: [__init__.py:L132-145](file:///workspace/homeassistant-wellbeing/custom_components/wellbeing/__init__.py#L132-145)
-- Stream event dispatch: [__init__.py:L168-186](file:///workspace/homeassistant-wellbeing/custom_components/wellbeing/__init__.py#L168-186)
+## 2. Hybrid Polling and SSE Livestream Coordinator
+Integrates a `pyelectroluxgroup` 0.3.0 direct-`aiohttp` SSE livestream loop (with livestream URL caching and status-aware progressive backoff) alongside a polling coordinator. The coordinator starts at the configured `base_interval` and dynamically adjusts its polling interval via `set_stream_active`: extending to `base_interval * 5` while the livestream is connected and falling back to `base_interval` (rescheduling any pending refresh timer when shortened) whenever the stream disconnects or exits. To prevent frequent stream updates from delaying/postponing polling updates (which fetch poll-only metadata like map coordinates), stream updates notify listeners via `async_update_listeners()` without resetting the coordinator's next poll timer.
+- Live stream listening task: [__init__.py:L87-90](file:///workspace/homeassistant-wellbeing/custom_components/wellbeing/__init__.py#L87-90)
+- Dynamic polling interval adjustment (`set_stream_active`): [__init__.py:L174-198](file:///workspace/homeassistant-wellbeing/custom_components/wellbeing/__init__.py#L174-198)
+- Stream event dispatch and fallback guard (`_listen_for_changes`): [__init__.py:L225-251](file:///workspace/homeassistant-wellbeing/custom_components/wellbeing/__init__.py#L225-251)
 
 ## 3. CPU-Bound Map Rendering in Executors
 Transforms local coordinates (crumbs, vacuum poses) into a PNG map. Map computation and image drawing (via Pillow) are synchronous and CPU-bound, requiring offloading to an executor thread to keep the event loop non-blocking.
