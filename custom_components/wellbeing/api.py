@@ -1301,16 +1301,19 @@ class WellbeingApiClient:
             if revision > poll_revision:
                 self._set_appliance_state(appliance, property_name, value)
 
+    async def _async_poll_appliance(self, appliance: ApiAppliance) -> None:
+        poll_revision = self._livestream_revision
+        await appliance.async_update()
+        # The poll supersedes earlier stream values. Preserve only events
+        # received while this appliance request was in flight.
+        self._reapply_concurrent_livestream_updates(appliance, poll_revision)
+
     async def async_get_appliances(self) -> Appliances:
         """Get data from the API."""
 
         await self._ensure_loaded()
         for appliance in self._api_appliances.values():
-            poll_revision = self._livestream_revision
-            await appliance.async_update()
-            # The poll supersedes earlier stream values. Preserve only events
-            # received while this appliance request was in flight.
-            self._reapply_concurrent_livestream_updates(appliance, poll_revision)
+            await self._async_poll_appliance(appliance)
 
         found_appliances = {}
         for appliance in (appliance for appliance in self._api_appliances.values()):
@@ -1776,6 +1779,45 @@ class WellbeingApiClient:
         raise ServiceValidationError(
             f"Command '{command}' is not recognized for appliance with id {pnc_id}"
         )
+
+    async def wait_for_work_mode(
+        self, pnc_id: str, mode: WorkMode, delays: tuple[int, ...] = (4, 5, 6, 7)
+    ) -> bool:
+        """Wait for the appliance's reported mode after a mode change.
+
+        Command acknowledgement may precede physical mode transition. Only
+        poll the affected appliance, and return immediately if already set.
+        """
+        appliance = self._api_appliances.get(pnc_id)
+        if appliance is None:
+            return False
+
+        def mode_confirmed() -> bool:
+            reported = _api_reported(appliance).get("Workmode")
+            return (
+                isinstance(reported, str)
+                and reported.casefold() == mode.value.casefold()
+            )
+
+        if mode_confirmed():
+            return True
+
+        for delay in delays:
+            await asyncio.sleep(delay)
+            # The live stream may have confirmed the mode while we waited.
+            if mode_confirmed():
+                return True
+            await self._async_poll_appliance(appliance)
+            if mode_confirmed():
+                return True
+
+        _LOGGER.warning(
+            "Appliance %s did not confirm Workmode %s after %s seconds",
+            pnc_id,
+            mode.value,
+            sum(delays),
+        )
+        return False
 
     async def set_fan_speed(self, pnc_id: str, level: int):
         data = {"Fanspeed": level}

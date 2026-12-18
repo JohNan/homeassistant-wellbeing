@@ -5,13 +5,14 @@ import math
 
 from homeassistant.components.fan import FanEntity, FanEntityFeature
 from homeassistant.const import Platform
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.util.percentage import (
     percentage_to_ranged_value,
     ranged_value_to_percentage,
 )
 
 from . import WellbeingDataUpdateCoordinator
-from .api import WorkMode
+from .api import Model, WorkMode
 from .const import DOMAIN
 from .entity import WellbeingEntity
 
@@ -86,6 +87,16 @@ class WellbeingFan(WellbeingEntity, FanEntity):
         else:
             self.async_write_ha_state()
 
+    async def _ensure_pm700_manual(self) -> None:
+        """Wait for the Pure Multi 700 to report Manual before setting speed."""
+        if self.get_appliance.model != Model.PM700:
+            return
+        if await self.api.wait_for_work_mode(self.pnc_id, WorkMode.MANUAL):
+            return
+        raise HomeAssistantError(
+            "Pure Multi 700 did not confirm Manual mode; fan speed was not sent"
+        )
+
     async def async_set_percentage(self, percentage: int) -> None:
         """Set the speed percentage of the fan."""
         if percentage == 0:
@@ -103,6 +114,7 @@ class WellbeingFan(WellbeingEntity, FanEntity):
         if not is_manual:
             await self.async_set_preset_mode(WorkMode.MANUAL)
 
+        await self._ensure_pm700_manual()
         await self.api.set_fan_speed(self.pnc_id, speed)
         self._speed = speed
         self.set_optimistic_state(Platform.FAN, self.entity_attr, speed)
@@ -180,7 +192,10 @@ class WellbeingFan(WellbeingEntity, FanEntity):
         self._set_optimistic_features(mode)
 
         if mode == WorkMode.MANUAL:
+            if self.get_appliance.model == Model.PM700:
+                self._notify_state_changed()
             try:
+                await self._ensure_pm700_manual()
                 await self.api.set_fan_speed(self.pnc_id, speed)
             except Exception:
                 self._notify_state_changed()
