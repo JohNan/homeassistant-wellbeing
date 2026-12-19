@@ -1,6 +1,7 @@
 """WellbeingEntity class"""
 
 import asyncio
+from collections.abc import Iterable
 
 from homeassistant.const import EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -76,9 +77,16 @@ class WellbeingEntity(CoordinatorEntity):
     # state in sync meanwhile and fetch the real state afterwards.
     REFRESH_DELAY = 15
 
-    def set_optimistic_state(self, entity_type, entity_attr, value) -> None:
+    def set_optimistic_state(
+        self,
+        entity_type,
+        entity_attr,
+        value,
+        *,
+        extra_stale: Iterable[object] = (),
+    ) -> None:
         """Update the entities of a property locally until the cloud confirms."""
-        self.get_appliance.set_optimistic(entity_attr, value)
+        self.get_appliance.set_optimistic(entity_attr, value, extra_stale=extra_stale)
         if self.hass is not None:
             # Every entity of the appliance may show this property.
             self.coordinator.async_update_listeners()

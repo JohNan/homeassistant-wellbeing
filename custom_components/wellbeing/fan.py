@@ -13,7 +13,7 @@ from homeassistant.util.percentage import (
 )
 
 from . import WellbeingDataUpdateCoordinator
-from .api import Model, WorkMode
+from .api import WORK_MODE_WAIT_DELAYS, Model, WorkMode
 from .const import DOMAIN
 from .entity import WellbeingEntity
 
@@ -90,45 +90,107 @@ class WellbeingFan(WellbeingEntity, FanEntity):
         else:
             self.async_write_ha_state()
 
-    async def _wait_for_manual_mode(self) -> None:
-        """Wait for the appliance to report Manual before sending fan speed."""
-        if await self.api.wait_for_work_mode(self.pnc_id, WorkMode.MANUAL):
-            return
-        raise HomeAssistantError(
+    def _manual_mode_timeout_error(self) -> HomeAssistantError:
+        return HomeAssistantError(
             f"{self.get_appliance.display_name} did not confirm Manual mode; "
             "fan speed was not sent"
         )
 
-    async def _async_set_fan_speed(
-        self, speed: int, *, notify_before_wait: bool = False
-    ) -> None:
-        """Send fan speed, waiting for Manual mode confirmation when required."""
-        if self.get_appliance.model in MODELS_WAIT_FOR_MANUAL:
-            if notify_before_wait:
-                self._notify_state_changed()
-            await self._wait_for_manual_mode()
-            await self.api.set_fan_speed(self.pnc_id, speed)
-            return
+    def _fan_speed_extra_stale(self, *, mode_changed: bool) -> tuple[object, ...]:
+        """Return transitional fan speeds to ignore until commanded speed settles."""
+        extra: list[object] = []
+        has_api_speed, api_speed = self.api.get_reported_property(
+            self.pnc_id, self.entity_attr
+        )
+        if has_api_speed:
+            extra.append(api_speed)
+        if mode_changed:
+            extra.append(0)
+            extra.append(self._speed_range[0])
+        return tuple(extra)
 
-        manual_confirmed = self.api.is_work_mode_confirmed(self.pnc_id, WorkMode.MANUAL)
-        try:
-            await self.api.set_fan_speed(self.pnc_id, speed)
-        except ClientResponseError as error:
-            if error.status != 406 or manual_confirmed:
-                raise
-            _LOGGER.debug(
-                "Fan speed command for %s (%s) returned HTTP 406 before Manual "
-                "mode was confirmed; waiting for Manual mode and retrying",
-                self.pnc_id,
-                self.get_appliance.model.value,
-            )
+    async def _async_set_fan_speed(
+        self,
+        speed: int,
+        *,
+        mode_changed: bool = False,
+        notify_before_wait: bool = False,
+    ) -> bool:
+        """Send fan speed with bounded Manual mode wait and HTTP 406 recovery.
+
+        Return whether a mode transition was in progress so callers include
+        startup speeds in the optimistic stale baseline.
+        """
+        remaining: tuple[int, ...] = WORK_MODE_WAIT_DELAYS
+        proactive = self.get_appliance.model in MODELS_WAIT_FOR_MANUAL
+        stale_manual = self.api.has_stale_work_mode(self.pnc_id, WorkMode.MANUAL)
+        manual_confirmed = not stale_manual and self.api.is_work_mode_confirmed(
+            self.pnc_id, WorkMode.MANUAL
+        )
+        can_retry_406 = mode_changed or stale_manual or not manual_confirmed
+        notified = False
+        fast_retry_used = False
+
+        if proactive:
             if notify_before_wait:
                 self._notify_state_changed()
+                notified = True
+            confirmed, remaining = await self.api.wait_for_work_mode_with_remaining(
+                self.pnc_id, WorkMode.MANUAL, remaining
+            )
+            if not confirmed:
+                raise self._manual_mode_timeout_error()
+
+        while True:
             try:
-                await self._wait_for_manual_mode()
-            except HomeAssistantError as wait_error:
-                raise wait_error from error
-            await self.api.set_fan_speed(self.pnc_id, speed)
+                await self.api.set_fan_speed(self.pnc_id, speed)
+                self.api.clear_stale_work_mode(self.pnc_id)
+                return can_retry_406
+            except ClientResponseError as error:
+                if error.status != 406 or not can_retry_406:
+                    raise
+                _LOGGER.debug(
+                    "Fan speed command for %s (%s) returned HTTP 406 before Manual "
+                    "mode settled; waiting for Manual mode and retrying",
+                    self.pnc_id,
+                    self.get_appliance.model.value,
+                )
+                if notify_before_wait and not notified:
+                    self._notify_state_changed()
+                    notified = True
+                if (
+                    not proactive
+                    and not fast_retry_used
+                    and not manual_confirmed
+                    and not self.api.has_stale_work_mode(self.pnc_id, WorkMode.MANUAL)
+                    and self.api.is_work_mode_confirmed(self.pnc_id, WorkMode.MANUAL)
+                ):
+                    fast_retry_used = True
+                    continue
+                if not remaining:
+                    raise self._manual_mode_timeout_error() from error
+                (
+                    confirmed,
+                    remaining,
+                ) = await self.api.wait_for_work_mode_with_remaining(
+                    self.pnc_id,
+                    WorkMode.MANUAL,
+                    remaining,
+                    skip_initial_check=True,
+                )
+                if not confirmed:
+                    raise self._manual_mode_timeout_error() from error
+
+    def _is_manual_mode(self) -> bool:
+        """Return whether the fan is currently controllable without switching modes."""
+        if self.preset_mode == WorkMode.MANUAL:
+            return True
+        # Virtual Heat mode keeps the underlying Manual Workmode on models like Fuji.
+        return (
+            self.preset_mode == WorkMode.HEAT
+            and self.get_appliance.is_manual_fan_control
+            and not self.api.has_stale_work_mode(self.pnc_id, WorkMode.MANUAL)
+        )
 
     async def async_set_percentage(self, percentage: int) -> None:
         """Set the speed percentage of the fan."""
@@ -139,17 +201,21 @@ class WellbeingFan(WellbeingEntity, FanEntity):
         speed = math.ceil(percentage_to_ranged_value(self._speed_range, percentage))
         _LOGGER.debug(f"async_set_percentage - speed: {speed} percentage: {percentage}")
 
-        is_manual = (
-            self.preset_mode == WorkMode.MANUAL
-            or self.get_appliance.is_manual_fan_control
-        )
+        is_manual = self._is_manual_mode()
         # make sure manual is set before setting speed
         if not is_manual:
             await self.async_set_preset_mode(WorkMode.MANUAL)
 
-        await self._async_set_fan_speed(speed)
+        mode_transition = await self._async_set_fan_speed(
+            speed, mode_changed=not is_manual
+        )
         self._speed = speed
-        self.set_optimistic_state(Platform.FAN, self.entity_attr, speed)
+        self.set_optimistic_state(
+            Platform.FAN,
+            self.entity_attr,
+            speed,
+            extra_stale=self._fan_speed_extra_stale(mode_changed=mode_transition),
+        )
         if self.hass is None:
             self.async_write_ha_state()
         await self.async_refresh_later()
@@ -218,6 +284,8 @@ class WellbeingFan(WellbeingEntity, FanEntity):
             percentage_to_ranged_value(self._speed_range, percentage or 10)
         )
 
+        was_manual = self._is_manual_mode()
+
         await self.api.set_work_mode(self.pnc_id, mode)
         self._preset_mode = mode
         self.get_appliance.set_mode(mode)
@@ -225,13 +293,21 @@ class WellbeingFan(WellbeingEntity, FanEntity):
 
         if mode == WorkMode.MANUAL:
             try:
-                await self._async_set_fan_speed(speed, notify_before_wait=True)
+                mode_transition = await self._async_set_fan_speed(
+                    speed,
+                    mode_changed=not was_manual,
+                    notify_before_wait=True,
+                )
             except Exception:
                 self._notify_state_changed()
                 await self.async_refresh_later()
                 raise
             self._speed = speed
-            self.get_appliance.set_optimistic(self.entity_attr, speed)
+            self.get_appliance.set_optimistic(
+                self.entity_attr,
+                speed,
+                extra_stale=self._fan_speed_extra_stale(mode_changed=mode_transition),
+            )
 
         self._notify_state_changed()
         await self.async_refresh_later()

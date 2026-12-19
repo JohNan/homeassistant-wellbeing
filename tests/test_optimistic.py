@@ -512,3 +512,92 @@ async def test_humidifier_turn_on_from_off_sets_optimistic_mode(hass):
 
         assert await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
+
+
+@pytest.mark.asyncio
+async def test_coordinator_followup_refresh_polls_until_optimistic_confirmed(hass):
+    """Follow-up polls run while optimistic state is pending and stop once confirmed."""
+    from custom_components.wellbeing import CONFIRMATION_FOLLOWUP_DELAYS
+
+    entry = MockConfigEntry(domain=DOMAIN, data={}, entry_id="followup_entry")
+    entry.add_to_hass(hass)
+    app = Appliance("Well A7", "pnc_a7", "WELLA7")
+    app.setup({"Workmode": "Manual", "Fanspeed": 1}, {})
+    appliances = Appliances({"pnc_a7": app})
+    client = SimpleNamespace(async_get_appliances=AsyncMock(return_value=appliances))
+    coordinator = WellbeingDataUpdateCoordinator(
+        hass, client, timedelta(seconds=300), entry
+    )
+    coordinator.data = {"appliances": appliances}
+
+    # Case 1: initial refresh leaves optimistic pending -> first follow-up confirms -> stop.
+    app.set_optimistic("Fanspeed", 4)
+    refresh_calls = 0
+
+    async def refresh_confirms_on_second():
+        nonlocal refresh_calls
+        refresh_calls += 1
+        if refresh_calls == 2:
+            app.setup({"Workmode": "Manual", "Fanspeed": 4}, {})
+
+    coordinator.async_request_refresh = AsyncMock(
+        side_effect=refresh_confirms_on_second
+    )
+    with patch("custom_components.wellbeing.asyncio.sleep") as sleep:
+        coordinator.async_schedule_refresh_later(15)
+        if coordinator._pending_refresh_task is not None:
+            await coordinator._pending_refresh_task
+
+    assert refresh_calls == 2
+    assert [c.args[0] for c in sleep.await_args_list] == [
+        15,
+        CONFIRMATION_FOLLOWUP_DELAYS[0],
+    ]
+    assert coordinator._pending_refresh_task is None
+
+    # Case 2: initial refresh confirms immediately -> 0 follow-up polls.
+    app.set_optimistic("Fanspeed", 3)
+    refresh_calls = 0
+
+    async def refresh_confirms_immediately():
+        nonlocal refresh_calls
+        refresh_calls += 1
+        app.setup({"Workmode": "Manual", "Fanspeed": 3}, {})
+
+    coordinator.async_request_refresh = AsyncMock(
+        side_effect=refresh_confirms_immediately
+    )
+    with patch("custom_components.wellbeing.asyncio.sleep") as sleep:
+        coordinator.async_schedule_refresh_later(15)
+        if coordinator._pending_refresh_task is not None:
+            await coordinator._pending_refresh_task
+
+    assert refresh_calls == 1
+    assert [c.args[0] for c in sleep.await_args_list] == [15]
+
+    # Case 3: SSE confirms during follow-up sleep -> breaks without polling.
+    app.set_optimistic("Fanspeed", 2)
+    refresh_calls = 0
+
+    async def refresh_stale():
+        nonlocal refresh_calls
+        refresh_calls += 1
+
+    def sse_confirms_during_sleep(delay):
+        if delay == CONFIRMATION_FOLLOWUP_DELAYS[0]:
+            app.setup({"Workmode": "Manual", "Fanspeed": 2}, {})
+
+    coordinator.async_request_refresh = AsyncMock(side_effect=refresh_stale)
+    with patch(
+        "custom_components.wellbeing.asyncio.sleep",
+        side_effect=sse_confirms_during_sleep,
+    ) as sleep:
+        coordinator.async_schedule_refresh_later(15)
+        if coordinator._pending_refresh_task is not None:
+            await coordinator._pending_refresh_task
+
+    assert refresh_calls == 1
+    assert [c.args[0] for c in sleep.await_args_list] == [
+        15,
+        CONFIRMATION_FOLLOWUP_DELAYS[0],
+    ]
