@@ -3,6 +3,7 @@
 import logging
 import math
 
+from aiohttp import ClientResponseError
 from homeassistant.components.fan import FanEntity, FanEntityFeature
 from homeassistant.const import Platform
 from homeassistant.exceptions import HomeAssistantError
@@ -17,6 +18,8 @@ from .const import DOMAIN
 from .entity import WellbeingEntity
 
 _LOGGER: logging.Logger = logging.getLogger(__package__)
+
+MODELS_WAIT_FOR_MANUAL = frozenset({Model.PM700, Model.WELLA7, Model.AX7})
 
 
 async def async_setup_entry(hass, entry, async_add_devices):
@@ -87,15 +90,45 @@ class WellbeingFan(WellbeingEntity, FanEntity):
         else:
             self.async_write_ha_state()
 
-    async def _ensure_pm700_manual(self) -> None:
-        """Wait for the Pure Multi 700 to report Manual before setting speed."""
-        if self.get_appliance.model != Model.PM700:
-            return
+    async def _wait_for_manual_mode(self) -> None:
+        """Wait for the appliance to report Manual before sending fan speed."""
         if await self.api.wait_for_work_mode(self.pnc_id, WorkMode.MANUAL):
             return
         raise HomeAssistantError(
-            "Pure Multi 700 did not confirm Manual mode; fan speed was not sent"
+            f"{self.get_appliance.display_name} did not confirm Manual mode; "
+            "fan speed was not sent"
         )
+
+    async def _async_set_fan_speed(
+        self, speed: int, *, notify_before_wait: bool = False
+    ) -> None:
+        """Send fan speed, waiting for Manual mode confirmation when required."""
+        if self.get_appliance.model in MODELS_WAIT_FOR_MANUAL:
+            if notify_before_wait:
+                self._notify_state_changed()
+            await self._wait_for_manual_mode()
+            await self.api.set_fan_speed(self.pnc_id, speed)
+            return
+
+        manual_confirmed = self.api.is_work_mode_confirmed(self.pnc_id, WorkMode.MANUAL)
+        try:
+            await self.api.set_fan_speed(self.pnc_id, speed)
+        except ClientResponseError as error:
+            if error.status != 406 or manual_confirmed:
+                raise
+            _LOGGER.debug(
+                "Fan speed command for %s (%s) returned HTTP 406 before Manual "
+                "mode was confirmed; waiting for Manual mode and retrying",
+                self.pnc_id,
+                self.get_appliance.model.value,
+            )
+            if notify_before_wait:
+                self._notify_state_changed()
+            try:
+                await self._wait_for_manual_mode()
+            except HomeAssistantError as wait_error:
+                raise wait_error from error
+            await self.api.set_fan_speed(self.pnc_id, speed)
 
     async def async_set_percentage(self, percentage: int) -> None:
         """Set the speed percentage of the fan."""
@@ -114,8 +147,7 @@ class WellbeingFan(WellbeingEntity, FanEntity):
         if not is_manual:
             await self.async_set_preset_mode(WorkMode.MANUAL)
 
-        await self._ensure_pm700_manual()
-        await self.api.set_fan_speed(self.pnc_id, speed)
+        await self._async_set_fan_speed(speed)
         self._speed = speed
         self.set_optimistic_state(Platform.FAN, self.entity_attr, speed)
         if self.hass is None:
@@ -192,11 +224,8 @@ class WellbeingFan(WellbeingEntity, FanEntity):
         self._set_optimistic_features(mode)
 
         if mode == WorkMode.MANUAL:
-            if self.get_appliance.model == Model.PM700:
-                self._notify_state_changed()
             try:
-                await self._ensure_pm700_manual()
-                await self.api.set_fan_speed(self.pnc_id, speed)
+                await self._async_set_fan_speed(speed, notify_before_wait=True)
             except Exception:
                 self._notify_state_changed()
                 await self.async_refresh_later()

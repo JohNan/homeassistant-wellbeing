@@ -1,8 +1,9 @@
-"""Tests for Pure Multi 700 fan speed changes."""
+"""Tests for fan speed changes during Workmode transitions."""
 
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
+from aiohttp import ClientResponseError
 from homeassistant.const import Platform
 from homeassistant.exceptions import HomeAssistantError
 from pyelectroluxgroup.appliance import Appliance as ApiAppliance
@@ -15,6 +16,8 @@ from custom_components.wellbeing.api import (
     WorkMode,
 )
 from custom_components.wellbeing.fan import WellbeingFan
+
+PROACTIVE_WAIT_MODELS = (Model.PM700, Model.WELLA7, Model.AX7)
 
 
 def _fan(hass, mode="Auto", model=Model.PM700):
@@ -34,9 +37,14 @@ def _fan(hass, mode="Auto", model=Model.PM700):
     return fan, api_app
 
 
+def _http_error(status: int, message: str = "Not Acceptable") -> ClientResponseError:
+    return ClientResponseError(MagicMock(), (), status=status, message=message)
+
+
 @pytest.mark.asyncio
-async def test_pm700_already_manual(hass):
-    fan, api_app = _fan(hass, mode="Manual")
+@pytest.mark.parametrize("model", PROACTIVE_WAIT_MODELS)
+async def test_pm700_already_manual(hass, model):
+    fan, api_app = _fan(hass, mode="Manual", model=model)
 
     with patch("custom_components.wellbeing.api.asyncio.sleep") as sleep:
         await fan.async_set_percentage(40)
@@ -47,8 +55,10 @@ async def test_pm700_already_manual(hass):
 
 
 @pytest.mark.asyncio
-async def test_pm700_livestream_confirms_manual_during_sleep(hass):
-    fan, api_app = _fan(hass)
+@pytest.mark.parametrize("model", PROACTIVE_WAIT_MODELS)
+@pytest.mark.parametrize("initial_mode", ["Auto", "PowerOff"])
+async def test_pm700_livestream_confirms_manual_during_sleep(hass, model, initial_mode):
+    fan, api_app = _fan(hass, mode=initial_mode, model=model)
 
     def confirm_manual(delay):
         api_app.send_command.assert_awaited_once_with({"Workmode": "Manual"})
@@ -69,8 +79,9 @@ async def test_pm700_livestream_confirms_manual_during_sleep(hass):
 
 
 @pytest.mark.asyncio
-async def test_pm700_turn_on_shows_manual_before_waiting(hass):
-    fan, api_app = _fan(hass, mode="PowerOff")
+@pytest.mark.parametrize("model", PROACTIVE_WAIT_MODELS)
+async def test_pm700_turn_on_shows_manual_before_waiting(hass, model):
+    fan, api_app = _fan(hass, mode="PowerOff", model=model)
 
     def check_mode(delay):
         fan.coordinator.async_update_listeners.assert_called_once()
@@ -132,8 +143,9 @@ async def test_pm700_missing_reported_state(hass):
 
 
 @pytest.mark.asyncio
-async def test_pm700_timeout_skips_fan_speed(hass):
-    fan, api_app = _fan(hass)
+@pytest.mark.parametrize("model", PROACTIVE_WAIT_MODELS)
+async def test_pm700_timeout_skips_fan_speed(hass, model):
+    fan, api_app = _fan(hass, model=model)
 
     with patch("custom_components.wellbeing.api.asyncio.sleep") as sleep:
         with pytest.raises(HomeAssistantError, match="did not confirm Manual mode"):
@@ -156,3 +168,149 @@ async def test_other_fans_do_not_wait_for_manual(hass):
         call({"Workmode": "Manual"}),
         call({"Fanspeed": 2}),
     ]
+
+
+@pytest.mark.asyncio
+async def test_other_fan_set_percentage_retries_after_406(hass):
+    fan, api_app = _fan(hass, mode="PowerOff", model=Model.WELLA5)
+    api_app.send_command.side_effect = [None, _http_error(406), None]
+
+    def poll():
+        api_app.state_data = {"properties": {"reported": {"Workmode": "Manual"}}}
+
+    api_app.async_update.side_effect = poll
+    with patch("custom_components.wellbeing.api.asyncio.sleep"):
+        await fan.async_set_percentage(40)
+
+    api_app.async_update.assert_awaited_once()
+    assert api_app.send_command.await_args_list == [
+        call({"Workmode": "Manual"}),
+        call({"Fanspeed": 2}),
+        call({"Fanspeed": 2}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_other_fan_turn_on_retries_after_406_and_notifies_manual(hass):
+    fan, api_app = _fan(hass, mode="PowerOff", model=Model.PUREA9)
+    api_app.send_command.side_effect = [None, _http_error(406), None]
+
+    def check_mode(delay):
+        fan.coordinator.async_update_listeners.assert_called_once()
+        assert fan.preset_mode == WorkMode.MANUAL
+
+    def poll():
+        api_app.state_data = {"properties": {"reported": {"Workmode": "Manual"}}}
+
+    api_app.async_update.side_effect = poll
+    with patch("custom_components.wellbeing.api.asyncio.sleep", side_effect=check_mode):
+        await fan.async_turn_on(percentage=40)
+
+    api_app.async_update.assert_awaited_once()
+    assert fan.percentage == 44
+    assert api_app.send_command.await_args_list == [
+        call({"Workmode": "Manual"}),
+        call({"Fanspeed": 4}),
+        call({"Fanspeed": 4}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_other_fan_406_with_inflight_livestream_confirmation_retries_immediately(
+    hass,
+):
+    fan, api_app = _fan(hass, mode="PowerOff", model=Model.WELLA5)
+
+    async def send_command(payload):
+        if payload == {"Fanspeed": 2} and api_app.send_command.await_count == 2:
+            fan.api.update_appliance_state(
+                fan.coordinator.data["appliances"], api_app.id, "Workmode", "Manual"
+            )
+            raise _http_error(406)
+
+    api_app.send_command.side_effect = send_command
+    with patch("custom_components.wellbeing.api.asyncio.sleep") as sleep:
+        await fan.async_set_percentage(40)
+
+    sleep.assert_not_awaited()
+    api_app.async_update.assert_not_awaited()
+    assert api_app.send_command.await_args_list == [
+        call({"Workmode": "Manual"}),
+        call({"Fanspeed": 2}),
+        call({"Fanspeed": 2}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_other_fan_406_timeout_raises_chained_error_without_retry(hass):
+    fan, api_app = _fan(hass, mode="PowerOff", model=Model.WELLA5)
+    api_app.send_command.side_effect = [None, _http_error(406)]
+
+    with patch("custom_components.wellbeing.api.asyncio.sleep") as sleep:
+        with pytest.raises(
+            HomeAssistantError, match="did not confirm Manual mode"
+        ) as exc_info:
+            await fan.async_set_percentage(40)
+
+    assert isinstance(exc_info.value.__cause__, ClientResponseError)
+    assert sleep.await_args_list == [call(4), call(5), call(6), call(7)]
+    assert api_app.async_update.await_count == 4
+    assert api_app.send_command.await_args_list == [
+        call({"Workmode": "Manual"}),
+        call({"Fanspeed": 2}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_other_fan_406_when_manual_already_confirmed_reraises(hass):
+    fan, api_app = _fan(hass, mode="Manual", model=Model.WELLA5)
+    api_app.send_command.side_effect = _http_error(406)
+
+    with patch.object(fan.api, "wait_for_work_mode") as wait:
+        with pytest.raises(ClientResponseError) as exc_info:
+            await fan.async_set_percentage(40)
+
+    assert exc_info.value.status == 406
+    wait.assert_not_awaited()
+    api_app.send_command.assert_awaited_once_with({"Fanspeed": 2})
+
+
+@pytest.mark.asyncio
+async def test_other_fan_non_406_error_reraises_without_wait(hass):
+    fan, api_app = _fan(hass, mode="PowerOff", model=Model.WELLA5)
+    api_app.send_command.side_effect = [None, _http_error(500, "Server Error")]
+
+    with patch.object(fan.api, "wait_for_work_mode") as wait:
+        with pytest.raises(ClientResponseError) as exc_info:
+            await fan.async_set_percentage(40)
+
+    assert exc_info.value.status == 500
+    wait.assert_not_awaited()
+    assert api_app.send_command.await_args_list == [
+        call({"Workmode": "Manual"}),
+        call({"Fanspeed": 2}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_is_work_mode_confirmed_rejects_appliance_state_off(hass):
+    fan, api_app = _fan(hass, mode="Manual", model=Model.FUJI)
+    api_app.state_data = {
+        "properties": {"reported": {"Workmode": "Manual", "applianceState": "off"}}
+    }
+
+    assert fan.api.is_work_mode_confirmed(api_app.id, WorkMode.MANUAL) is False
+
+    def poll():
+        api_app.state_data = {
+            "properties": {
+                "reported": {"Workmode": "Manual", "applianceState": "running"}
+            }
+        }
+
+    api_app.async_update.side_effect = poll
+    with patch("custom_components.wellbeing.api.asyncio.sleep"):
+        assert (
+            await fan.api.wait_for_work_mode(api_app.id, WorkMode.MANUAL, (1,)) is True
+        )
+    assert fan.api.is_work_mode_confirmed(api_app.id, WorkMode.MANUAL) is True

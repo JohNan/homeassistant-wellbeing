@@ -1780,6 +1780,23 @@ class WellbeingApiClient:
             f"Command '{command}' is not recognized for appliance with id {pnc_id}"
         )
 
+    def is_work_mode_confirmed(self, pnc_id: str, mode: WorkMode) -> bool:
+        """Return whether the appliance's reported state confirms the work mode."""
+        appliance = self._api_appliances.get(pnc_id)
+        if appliance is None:
+            return False
+        reported = _api_reported(appliance)
+        workmode = reported.get("Workmode")
+        if not (
+            isinstance(workmode, str) and workmode.casefold() == mode.value.casefold()
+        ):
+            return False
+        if mode != WorkMode.OFF:
+            appliance_state = reported.get("applianceState")
+            if isinstance(appliance_state, str) and appliance_state.casefold() == "off":
+                return False
+        return True
+
     async def wait_for_work_mode(
         self, pnc_id: str, mode: WorkMode, delays: tuple[int, ...] = (4, 5, 6, 7)
     ) -> bool:
@@ -1792,23 +1809,16 @@ class WellbeingApiClient:
         if appliance is None:
             return False
 
-        def mode_confirmed() -> bool:
-            reported = _api_reported(appliance).get("Workmode")
-            return (
-                isinstance(reported, str)
-                and reported.casefold() == mode.value.casefold()
-            )
-
-        if mode_confirmed():
+        if self.is_work_mode_confirmed(pnc_id, mode):
             return True
 
         for delay in delays:
             await asyncio.sleep(delay)
             # The live stream may have confirmed the mode while we waited.
-            if mode_confirmed():
+            if self.is_work_mode_confirmed(pnc_id, mode):
                 return True
             await self._async_poll_appliance(appliance)
-            if mode_confirmed():
+            if self.is_work_mode_confirmed(pnc_id, mode):
                 return True
 
         _LOGGER.warning(
