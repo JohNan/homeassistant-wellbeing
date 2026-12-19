@@ -34,6 +34,7 @@ from .const import (
 _LOGGER: logging.Logger = logging.getLogger(__package__)
 AUTH_ERROR_STATUSES = {401, 403}
 STATE_RETRY_COOLDOWN = 300
+CONFIRMATION_FOLLOWUP_DELAYS: tuple[float, ...] = (30.0, 45.0)
 PLATFORMS = [
     Platform.SENSOR,
     Platform.FAN,
@@ -177,7 +178,7 @@ class WellbeingDataUpdateCoordinator(DataUpdateCoordinator):
         )
 
     def async_schedule_refresh_later(self, delay: float) -> None:
-        """Schedule a debounced refresh after an appliance command."""
+        """Schedule a debounced refresh and bounded follow-ups after a command."""
         if (
             self._pending_refresh_task is not None
             and not self._pending_refresh_task.done()
@@ -186,17 +187,31 @@ class WellbeingDataUpdateCoordinator(DataUpdateCoordinator):
 
         entry_id = self.config_entry.entry_id if self.config_entry else "coordinator"
 
+        def _has_pending_optimistic() -> bool:
+            appliances = (
+                self.data.get("appliances") if isinstance(self.data, dict) else None
+            )
+            return appliances is not None and appliances.has_pending_optimistic()
+
         async def _refresh() -> None:
             try:
                 await asyncio.sleep(delay)
                 await self.async_request_refresh()
+                for followup_delay in CONFIRMATION_FOLLOWUP_DELAYS:
+                    if not _has_pending_optimistic():
+                        break
+                    await asyncio.sleep(followup_delay)
+                    if not _has_pending_optimistic():
+                        break
+                    await self.async_request_refresh()
             finally:
                 if self._pending_refresh_task is asyncio.current_task():
                     self._pending_refresh_task = None
 
-        self._pending_refresh_task = self.hass.async_create_background_task(
+        task = self.hass.async_create_background_task(
             _refresh(), f"wellbeing_refresh_{entry_id}"
         )
+        self._pending_refresh_task = None if task.done() else task
 
     def set_stream_active(self, active: bool) -> None:
         """Adjust polling interval based on livestream connection state."""
