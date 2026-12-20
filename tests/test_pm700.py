@@ -86,6 +86,7 @@ async def test_pm700_turn_on_shows_manual_before_waiting(hass, model):
     def check_mode(delay):
         fan.coordinator.async_update_listeners.assert_called_once()
         assert fan.preset_mode == WorkMode.MANUAL
+        assert fan.percentage == 40
 
     def poll():
         api_app.send_command.assert_awaited_once_with({"Workmode": "Manual"})
@@ -198,6 +199,7 @@ async def test_other_fan_turn_on_retries_after_406_and_notifies_manual(hass):
     def check_mode(delay):
         fan.coordinator.async_update_listeners.assert_called_once()
         assert fan.preset_mode == WorkMode.MANUAL
+        assert fan.percentage == 44
 
     def poll():
         api_app.state_data = {"properties": {"reported": {"Workmode": "Manual"}}}
@@ -565,3 +567,113 @@ async def test_preset_manual_then_percentage_preserves_optimistic_speed_over_sta
     )
     assert fan.percentage == 80
     assert "Fanspeed" in fan.get_appliance._optimistic
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", PROACTIVE_WAIT_MODELS)
+async def test_set_percentage_from_off_shows_requested_speed_before_waiting(
+    hass, model
+):
+    fan, api_app = _fan(hass, mode="PowerOff", model=model)
+    api_app.state_data = {
+        "properties": {"reported": {"Workmode": "PowerOff", "Fanspeed": 0}}
+    }
+    fan.get_appliance.setup(api_app.state, {})
+
+    def check_pending(delay):
+        fan.coordinator.async_update_listeners.assert_called_once()
+        assert fan.preset_mode == WorkMode.MANUAL
+        assert fan.percentage == 40
+
+    def poll():
+        api_app.state_data = {
+            "properties": {"reported": {"Workmode": "Manual", "Fanspeed": 1}}
+        }
+
+    api_app.async_update.side_effect = poll
+    with patch(
+        "custom_components.wellbeing.api.asyncio.sleep", side_effect=check_pending
+    ):
+        await fan.async_set_percentage(40)
+
+    assert fan.percentage == 40
+
+
+@pytest.mark.asyncio
+async def test_set_percentage_from_off_rolls_back_optimistic_speed_on_timeout(hass):
+    fan, api_app = _fan(hass, mode="PowerOff", model=Model.WELLA7)
+    api_app.state_data = {
+        "properties": {"reported": {"Workmode": "PowerOff", "Fanspeed": 0}}
+    }
+    fan.get_appliance.setup(api_app.state, {})
+
+    with patch("custom_components.wellbeing.api.asyncio.sleep"):
+        with pytest.raises(HomeAssistantError, match="did not confirm Manual mode"):
+            await fan.async_set_percentage(40)
+
+    assert "Fanspeed" not in fan.get_appliance._optimistic
+    assert fan.percentage == 0
+    assert fan.preset_mode == WorkMode.MANUAL
+
+
+@pytest.mark.asyncio
+async def test_turn_on_from_off_rolls_back_optimistic_speed_on_timeout(hass):
+    fan, api_app = _fan(hass, mode="PowerOff", model=Model.WELLA7)
+    api_app.state_data = {
+        "properties": {"reported": {"Workmode": "PowerOff", "Fanspeed": 0}}
+    }
+    fan.get_appliance.setup(api_app.state, {})
+
+    with patch("custom_components.wellbeing.api.asyncio.sleep"):
+        with pytest.raises(HomeAssistantError, match="did not confirm Manual mode"):
+            await fan.async_turn_on(percentage=40)
+
+    assert "Fanspeed" not in fan.get_appliance._optimistic
+    assert fan.percentage == 0
+    assert fan.preset_mode == WorkMode.MANUAL
+
+
+@pytest.mark.asyncio
+async def test_set_percentage_from_preset_manual_rolls_back_prior_optimistic_on_timeout(
+    hass,
+):
+    fan, api_app = _fan(hass, mode="PowerOff", model=Model.WELLA7)
+    api_app.state_data = {
+        "properties": {"reported": {"Workmode": "PowerOff", "Fanspeed": 0}}
+    }
+    fan.get_appliance.setup(api_app.state, {})
+
+    await fan.async_set_preset_mode(WorkMode.MANUAL)
+    fan.get_appliance.set_optimistic("Fanspeed", 3, extra_stale=(0, 1))
+    prior = fan.get_appliance.snapshot_optimistic("Fanspeed")
+
+    with patch("custom_components.wellbeing.api.asyncio.sleep"):
+        with pytest.raises(HomeAssistantError, match="did not confirm Manual mode"):
+            await fan.async_set_percentage(80)
+
+    assert fan.get_appliance.snapshot_optimistic("Fanspeed") is prior
+    assert fan.percentage == 60
+
+
+@pytest.mark.asyncio
+async def test_timeout_rollback_does_not_overwrite_newer_optimistic_speed(hass):
+    fan, api_app = _fan(hass, mode="PowerOff", model=Model.WELLA7)
+    api_app.state_data = {
+        "properties": {"reported": {"Workmode": "PowerOff", "Fanspeed": 0}}
+    }
+    fan.get_appliance.setup(api_app.state, {})
+
+    def newer_command_sets_speed_5(delay):
+        if delay == 4:
+            fan._speed = 5
+            fan.get_appliance.set_optimistic("Fanspeed", 5, extra_stale=(0, 1))
+
+    with patch(
+        "custom_components.wellbeing.api.asyncio.sleep",
+        side_effect=newer_command_sets_speed_5,
+    ):
+        with pytest.raises(HomeAssistantError, match="did not confirm Manual mode"):
+            await fan.async_set_percentage(40)
+
+    assert fan.percentage == 100
+    assert fan.get_appliance.snapshot_optimistic("Fanspeed").value == 5
