@@ -978,6 +978,34 @@ class Appliance:
         """Clear any pending optimistic value for a single attribute."""
         self._optimistic_state.attrs.pop(attr, None)
 
+    def snapshot_optimistic(self, attr: str) -> _OptimisticEntry | None:
+        """Capture the current optimistic entry for rollback on failed commands."""
+        return self._optimistic_state.attrs.get(attr)
+
+    def restore_optimistic(
+        self,
+        attr: str,
+        snapshot: _OptimisticEntry | None,
+        *,
+        expected: _OptimisticEntry | None = None,
+    ) -> bool:
+        """Restore a snapshotted optimistic entry unless superseded by another command."""
+        if (
+            expected is not None
+            and self._optimistic_state.attrs.get(attr) is not expected
+        ):
+            return False
+        if snapshot is None:
+            self._optimistic_state.attrs.pop(attr, None)
+            value = self.reported_state.get(attr)
+        else:
+            self._optimistic_state.attrs[attr] = snapshot
+            value = snapshot.value
+        for entity in self.entities:
+            if entity.attr == attr:
+                entity._state = value
+        return True
+
     def _apply_optimistic(self, data) -> None:
         now = monotonic()
         entry = self._optimistic_state.mode

@@ -115,6 +115,7 @@ class WellbeingFan(WellbeingEntity, FanEntity):
         *,
         mode_changed: bool = False,
         notify_before_wait: bool = False,
+        apply_optimistic_before_wait: bool = False,
     ) -> bool:
         """Send fan speed with bounded Manual mode wait and HTTP 406 recovery.
 
@@ -130,56 +131,91 @@ class WellbeingFan(WellbeingEntity, FanEntity):
         can_retry_406 = mode_changed or stale_manual or not manual_confirmed
         notified = False
         fast_retry_used = False
+        prev_speed = self._speed
+        prev_optimistic = None
+        pending_optimistic = None
 
-        if proactive:
+        def _notify_pending() -> None:
+            nonlocal notified, prev_optimistic, pending_optimistic
+            if notified:
+                return
+            if apply_optimistic_before_wait:
+                prev_optimistic = self.get_appliance.snapshot_optimistic(
+                    self.entity_attr
+                )
+                self._speed = speed
+                self.get_appliance.set_optimistic(
+                    self.entity_attr,
+                    speed,
+                    extra_stale=self._fan_speed_extra_stale(mode_changed=can_retry_406),
+                )
+                pending_optimistic = self.get_appliance.snapshot_optimistic(
+                    self.entity_attr
+                )
             if notify_before_wait:
                 self._notify_state_changed()
-                notified = True
-            confirmed, remaining = await self.api.wait_for_work_mode_with_remaining(
-                self.pnc_id, WorkMode.MANUAL, remaining
-            )
-            if not confirmed:
-                raise self._manual_mode_timeout_error()
+            notified = True
 
-        while True:
-            try:
-                await self.api.set_fan_speed(self.pnc_id, speed)
-                self.api.clear_stale_work_mode(self.pnc_id)
-                return can_retry_406
-            except ClientResponseError as error:
-                if error.status != 406 or not can_retry_406:
-                    raise
-                _LOGGER.debug(
-                    "Fan speed command for %s (%s) returned HTTP 406 before Manual "
-                    "mode settled; waiting for Manual mode and retrying",
-                    self.pnc_id,
-                    self.get_appliance.model.value,
-                )
-                if notify_before_wait and not notified:
-                    self._notify_state_changed()
-                    notified = True
-                if (
-                    not proactive
-                    and not fast_retry_used
-                    and not manual_confirmed
-                    and not self.api.has_stale_work_mode(self.pnc_id, WorkMode.MANUAL)
-                    and self.api.is_work_mode_confirmed(self.pnc_id, WorkMode.MANUAL)
-                ):
-                    fast_retry_used = True
-                    continue
-                if not remaining:
-                    raise self._manual_mode_timeout_error() from error
-                (
-                    confirmed,
-                    remaining,
-                ) = await self.api.wait_for_work_mode_with_remaining(
-                    self.pnc_id,
-                    WorkMode.MANUAL,
-                    remaining,
-                    skip_initial_check=True,
+        try:
+            if proactive:
+                if not manual_confirmed:
+                    _notify_pending()
+                confirmed, remaining = await self.api.wait_for_work_mode_with_remaining(
+                    self.pnc_id, WorkMode.MANUAL, remaining
                 )
                 if not confirmed:
-                    raise self._manual_mode_timeout_error() from error
+                    raise self._manual_mode_timeout_error()
+
+            while True:
+                try:
+                    await self.api.set_fan_speed(self.pnc_id, speed)
+                    self.api.clear_stale_work_mode(self.pnc_id)
+                    return can_retry_406
+                except ClientResponseError as error:
+                    if error.status != 406 or not can_retry_406:
+                        raise
+                    _LOGGER.debug(
+                        "Fan speed command for %s (%s) returned HTTP 406 before Manual "
+                        "mode settled; waiting for Manual mode and retrying",
+                        self.pnc_id,
+                        self.get_appliance.model.value,
+                    )
+                    _notify_pending()
+                    if (
+                        not proactive
+                        and not fast_retry_used
+                        and not manual_confirmed
+                        and not self.api.has_stale_work_mode(
+                            self.pnc_id, WorkMode.MANUAL
+                        )
+                        and self.api.is_work_mode_confirmed(
+                            self.pnc_id, WorkMode.MANUAL
+                        )
+                    ):
+                        fast_retry_used = True
+                        continue
+                    if not remaining:
+                        raise self._manual_mode_timeout_error() from error
+                    (
+                        confirmed,
+                        remaining,
+                    ) = await self.api.wait_for_work_mode_with_remaining(
+                        self.pnc_id,
+                        WorkMode.MANUAL,
+                        remaining,
+                        skip_initial_check=True,
+                    )
+                    if not confirmed:
+                        raise self._manual_mode_timeout_error() from error
+        except Exception:
+            if pending_optimistic is not None:
+                if self.get_appliance.restore_optimistic(
+                    self.entity_attr, prev_optimistic, expected=pending_optimistic
+                ):
+                    self._speed = prev_speed
+                    if notify_before_wait:
+                        self._notify_state_changed()
+            raise
 
     def _is_manual_mode(self) -> bool:
         """Return whether the fan is currently controllable without switching modes."""
@@ -204,11 +240,42 @@ class WellbeingFan(WellbeingEntity, FanEntity):
         is_manual = self._is_manual_mode()
         # make sure manual is set before setting speed
         if not is_manual:
-            await self.async_set_preset_mode(WorkMode.MANUAL)
+            await self._async_set_preset_mode(WorkMode.MANUAL, notify=False)
 
-        mode_transition = await self._async_set_fan_speed(
-            speed, mode_changed=not is_manual
-        )
+        prev_speed = self._speed
+        prev_optimistic = self.get_appliance.snapshot_optimistic(self.entity_attr)
+        pending_optimistic = None
+        pre_notified = False
+        if not is_manual:
+            self._speed = speed
+            self.get_appliance.set_optimistic(
+                self.entity_attr,
+                speed,
+                extra_stale=self._fan_speed_extra_stale(mode_changed=True),
+            )
+            pending_optimistic = self.get_appliance.snapshot_optimistic(
+                self.entity_attr
+            )
+            self._notify_state_changed()
+            pre_notified = True
+
+        try:
+            mode_transition = await self._async_set_fan_speed(
+                speed,
+                mode_changed=not is_manual,
+                notify_before_wait=not pre_notified,
+                apply_optimistic_before_wait=not pre_notified,
+            )
+        except Exception:
+            if pre_notified:
+                if self.get_appliance.restore_optimistic(
+                    self.entity_attr, prev_optimistic, expected=pending_optimistic
+                ):
+                    self._speed = prev_speed
+                self._notify_state_changed()
+                await self.async_refresh_later()
+            raise
+
         self._speed = speed
         self.set_optimistic_state(
             Platform.FAN,
@@ -236,6 +303,11 @@ class WellbeingFan(WellbeingEntity, FanEntity):
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Set new preset mode."""
+        await self._async_set_preset_mode(preset_mode, notify=True)
+
+    async def _async_set_preset_mode(
+        self, preset_mode: str, *, notify: bool = True
+    ) -> None:
         self._valid_preset_mode_or_raise(preset_mode)
         mode = WorkMode(preset_mode)
 
@@ -245,7 +317,8 @@ class WellbeingFan(WellbeingEntity, FanEntity):
         self._set_optimistic_features(mode)
         if mode == WorkMode.OFF:
             self.get_appliance.clear_optimistic(self.entity_attr)
-        self._notify_state_changed()
+        if notify:
+            self._notify_state_changed()
         await self.async_refresh_later()
 
     def _set_optimistic_features(self, mode: WorkMode) -> None:
@@ -297,6 +370,7 @@ class WellbeingFan(WellbeingEntity, FanEntity):
                     speed,
                     mode_changed=not was_manual,
                     notify_before_wait=True,
+                    apply_optimistic_before_wait=True,
                 )
             except Exception:
                 self._notify_state_changed()
