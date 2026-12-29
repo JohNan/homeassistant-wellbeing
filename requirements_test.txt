@@ -1,4 +1,6 @@
 pytest
 pytest-cov
 pytest-homeassistant-custom-component
+# pytest-homeassistant-custom-component for HA 2026.9 mocks habluetooth.util.recover_adapter (removed in 10.x)
+habluetooth<10
 PyTurboJPEG
