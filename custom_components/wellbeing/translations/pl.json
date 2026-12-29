@@ -6,7 +6,8 @@
         "data": {
           "api_key": "Klucz API",
           "refresh_token": "Token Odświeżania (Refresh Token)",
-          "access_token": "Token Dostępu (Access Token)"
+          "access_token": "Token Dostępu (Access Token)",
+          "stream": "Użyj Live Stream API zamiast odpytywania (polling)"
         }
       },
       "reauth_validate": {
@@ -35,7 +36,8 @@
           "scan_interval": "Interwał aktualizacji API (w sekundach)",
           "binary_sensor": "Sensor binarny aktywowany",
           "sensor": "Sensor aktywowany",
-          "switch": "Przełącznik aktywowany"
+          "switch": "Przełącznik aktywowany",
+          "stream": "Użyj Live Stream API zamiast odpytywania (polling)"
         }
       }
     }

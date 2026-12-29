@@ -2,22 +2,28 @@
   "config": {
     "step": {
       "user": {
-        "description": "Si vous avez besoin d'aide pour la configuration, regardez ici: [{docs_url}]({docs_url})",
+        "description": "Si vous avez besoin d'aide pour la configuration, regardez ici : [{docs_url}]({docs_url})",
         "data": {
-          "username": "Identifiant",
-          "password": "Mot de Passe"
+          "api_key": "Clé API",
+          "refresh_token": "Refresh Token",
+          "access_token": "Access Token",
+          "stream": "Utiliser l'API Live Stream au lieu du polling"
         }
       },
       "reauth_validate": {
         "data": {
-          "password": "Password"
+          "api_key": "Clé API",
+          "refresh_token": "Refresh Token",
+          "access_token": "Access Token"
         },
-        "description": "Enter the password for {username}.",
-        "title": "Reauthenticate an Electrolux account"
+        "description": "Vérifiez que les informations sont correctes.",
+        "title": "Se réauthentifier auprès de l'API Electrolux"
       }
     },
     "error": {
-      "auth": "Identifiant ou mot de passe erroné."
+      "auth": "Échec de l'authentification",
+      "reauth_successful": "[%key:common::config_flow::abort::reauth_successful%]",
+      "reauth_unsuccessful": "La réauthentification a échoué. Veuillez supprimer l'intégration et la configurer à nouveau."
     },
     "abort": {
       "single_instance_allowed": "Une seule instance est autorisée."
@@ -27,9 +33,11 @@
     "step": {
       "user": {
         "data": {
+          "scan_interval": "Intervalle de mise à jour de l'API (secondes)",
           "binary_sensor": "Capteur binaire activé",
           "sensor": "Capteur activé",
-          "switch": "Interrupteur activé"
+          "switch": "Interrupteur activé",
+          "stream": "Utiliser l'API Live Stream au lieu du polling"
         }
       }
     }

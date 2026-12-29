@@ -2,34 +2,42 @@
   "config": {
     "step": {
       "user": {
-        "description": "Hvis du trenger hjep til konfigurasjon ta en titt her: [{docs_url}]({docs_url})",
+        "description": "Hvis du trenger hjelp til konfigurasjonen kan du ta en titt her: [{docs_url}]({docs_url})",
         "data": {
-          "username": "Brukernavn",
-          "password": "Passord"
+          "api_key": "API-nøkkel",
+          "refresh_token": "Refresh Token",
+          "access_token": "Access Token",
+          "stream": "Bruk Live Stream API i stedet for polling"
         }
       },
       "reauth_validate": {
         "data": {
-          "password": "Password"
+          "api_key": "API-nøkkel",
+          "refresh_token": "Refresh Token",
+          "access_token": "Access Token"
         },
-        "description": "Enter the password for {username}.",
-        "title": "Reauthenticate an Electrolux account"
+        "description": "Kontroller at informasjonen er korrekt.",
+        "title": "Re-autentiser mot Electrolux API"
       }
     },
     "error": {
-      "auth": "Brukernavn/Passord er feil."
+      "auth": "Autentisering mislyktes",
+      "reauth_successful": "[%key:common::config_flow::abort::reauth_successful%]",
+      "reauth_unsuccessful": "Re-autentisering mislyktes. Fjern integrasjonen og sett den opp på nytt."
     },
     "abort": {
-      "single_instance_allowed": "Denne integrasjonen kan kun konfigureres en gang."
+      "single_instance_allowed": "Kun én instans er tillatt."
     }
   },
   "options": {
     "step": {
       "user": {
         "data": {
-          "binary_sensor": "Binær sensor aktivert",
+          "scan_interval": "API-oppdateringsintervall (sekunder)",
+          "binary_sensor": "Binærsensor aktivert",
           "sensor": "Sensor aktivert",
-          "switch": "Bryter aktivert"
+          "switch": "Bryter aktivert",
+          "stream": "Bruk Live Stream API i stedet for polling"
         }
       }
     }
