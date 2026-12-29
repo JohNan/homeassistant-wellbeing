@@ -6,7 +6,8 @@
         "data": {
           "api_key": "API key",
           "refresh_token": "Refresh Token",
-          "access_token": "Access Token"
+          "access_token": "Access Token",
+          "stream": "Gebruik de Live Stream API in plaats van polling"
         }
       },
       "reauth_validate": {
@@ -35,7 +36,8 @@
           "scan_interval": "API update interval (seconden)",
           "binary_sensor": "Binaire sensor geactiveerd",
           "sensor": "Sensor geactiveerd",
-          "switch": "Schakelaar geactiveerd"
+          "switch": "Schakelaar geactiveerd",
+          "stream": "Gebruik de Live Stream API in plaats van polling"
         }
       }
     }
