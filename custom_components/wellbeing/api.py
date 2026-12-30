@@ -21,7 +21,6 @@ from homeassistant.const import (
     UnitOfTemperature,
 )
 from homeassistant.exceptions import ServiceValidationError
-from homeassistant.helpers.typing import UNDEFINED
 from pyelectroluxgroup.api import ElectroluxHubAPI
 from pyelectroluxgroup.appliance import Appliance as ApiAppliance
 
@@ -213,7 +212,7 @@ class ApplianceEntity:
         name,
         attr,
         device_class=None,
-        entity_category: EntityCategory = UNDEFINED,
+        entity_category: EntityCategory | None = None,
         state_class: SensorStateClass | str | None = None,
     ) -> None:
         self.attr = attr
@@ -247,7 +246,7 @@ class ApplianceSensor(ApplianceEntity):
         attr,
         unit="",
         device_class=None,
-        entity_category: EntityCategory = UNDEFINED,
+        entity_category: EntityCategory | None = None,
         state_class: SensorStateClass | str | None = None,
         transform=None,
     ) -> None:
@@ -281,7 +280,11 @@ class ApplianceBinary(ApplianceEntity):
     entity_type: int = Platform.BINARY_SENSOR
 
     def __init__(
-        self, name, attr, device_class=None, entity_category: EntityCategory = UNDEFINED
+        self,
+        name,
+        attr,
+        device_class=None,
+        entity_category: EntityCategory | None = None,
     ) -> None:
         super().__init__(name, attr, device_class, entity_category)
 
@@ -322,7 +325,7 @@ class ApplianceSelect(ApplianceEntity):
         name,
         attr,
         options: list[str] | None = None,
-        entity_category: EntityCategory = UNDEFINED,
+        entity_category: EntityCategory | None = None,
     ) -> None:
         super().__init__(name, attr, None, entity_category)
         self.options = options or []
