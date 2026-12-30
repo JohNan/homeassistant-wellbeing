@@ -7,7 +7,7 @@ import pytest
 from aiohttp import ClientResponseError
 from homeassistant.components.binary_sensor import BinarySensorDeviceClass
 from homeassistant.components.sensor import SensorDeviceClass, SensorStateClass
-from homeassistant.const import Platform
+from homeassistant.const import EntityCategory, Platform
 
 from custom_components.wellbeing.api import (
     Appliance,
@@ -16,6 +16,7 @@ from custom_components.wellbeing.api import (
     ApplianceConsumableSensor,
     ApplianceFan,
     Appliances,
+    ApplianceSelect,
     ApplianceSensor,
     ApplianceVacuum,
     LouverSwingMode,
@@ -43,25 +44,52 @@ def test_appliance_entities():
         SensorStateClass.MEASUREMENT,
     )
     assert sensor.entity_type == Platform.SENSOR
+    assert sensor.entity_category == "diagnostic"
     assert sensor.state is None
     sensor.setup({"sensor_attr": 25.5})
     assert sensor.state == 25.5
     sensor.clear_state()
     assert sensor.state is None
 
+    default_sensor = ApplianceSensor("Default Sensor", "default_attr")
+    assert default_sensor.entity_category is None
+
+    diagnostic_sensor = ApplianceSensor(
+        "Diagnostic Sensor",
+        "diag_attr",
+        entity_category=EntityCategory.DIAGNOSTIC,
+    )
+    assert diagnostic_sensor.entity_category == EntityCategory.DIAGNOSTIC
+
     fan = ApplianceFan("Fan Name", "fan_attr")
     assert fan.entity_type == Platform.FAN
+    assert fan.entity_category is None
 
     vacuum = ApplianceVacuum("Vacuum Name", "vacuum_attr")
     assert vacuum.entity_type == Platform.VACUUM
+    assert vacuum.entity_category is None
 
     binary = ApplianceBinary(
         "Binary Name", "binary_attr", BinarySensorDeviceClass.CONNECTIVITY
     )
     assert binary.entity_type == Platform.BINARY_SENSOR
+    assert binary.entity_category is None
 
     climate = ApplianceClimate("Climate Name", "climate_attr")
     assert climate.entity_type == Platform.CLIMATE
+    assert climate.entity_category is None
+
+    select = ApplianceSelect("Select Name", "select_attr", options=["a", "b"])
+    assert select.entity_type == Platform.SELECT
+    assert select.entity_category is None
+
+    config_select = ApplianceSelect(
+        "Config Select",
+        "config_attr",
+        options=["on", "off"],
+        entity_category=EntityCategory.CONFIG,
+    )
+    assert config_select.entity_category == EntityCategory.CONFIG
 
     consumable = ApplianceConsumableSensor("Consumable", "filter_life", 1000)
     assert consumable.entity_type == Platform.SENSOR
